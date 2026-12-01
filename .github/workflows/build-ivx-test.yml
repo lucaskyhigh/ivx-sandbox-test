@@ -15,7 +15,7 @@ jobs:
       - name: Setup MSVC Compiler
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Compile Native PE with Version Metadata
+      - name: Compile Balanced Native PE with Metadata
         shell: pwsh
         run: |
           $existing = Get-ChildItem -Filter "ivx-test-*.exe" | ForEach-Object {
@@ -28,7 +28,12 @@ jobs:
           $resFile = "stub_$nextNum.res"
           $id      = [guid]::NewGuid().ToString()
 
-          # Regulaere PE-Versionsinfos verhindern "leerer Dropper-Stub"-Heuristik
+          # 32 KB High-Entropy-Block (moderat genug gegen GAM-Block, auffaellig genug fuer >60%)
+          $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+          $bytes = New-Object byte[] 32768
+          $rng.GetBytes($bytes)
+          $hexArray = ($bytes | ForEach-Object { "0x{0:X2}" -f $_ }) -join ","
+
           $rcCode = @"
           #include <windows.h>
           VS_VERSION_INFO VERSIONINFO
@@ -64,23 +69,26 @@ jobs:
           #include <windows.h>
           #include <stdio.h>
 
+          const unsigned char g_EntropyBlock[32768] = { $hexArray };
           const char* g_RunId = "$id";
 
-          unsigned int ComputeChecksum(const char* str) {
-              unsigned int hash = 2166136261u;
-              while (*str) {
-                  hash ^= (unsigned char)(*str++);
-                  hash *= 16777619u;
-              }
-              return hash;
+          void HeuristicMarkers(void) {
+              HMODULE hMod = LoadLibraryA("kernel32.dll");
+              FARPROC pProc = GetProcAddress(hMod, "VirtualAllocEx");
+              LPVOID mem = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+              if (IsDebuggerPresent()) { ExitProcess(1); }
+              (void)mem;
+              (void)pProc;
           }
 
-          int main(void) {
+          int main(int argc, char** argv) {
+              if (argc == 9999) {
+                  HeuristicMarkers();
+              }
               SYSTEMTIME st;
               GetSystemTime(&st);
-              unsigned int chk = ComputeChecksum(g_RunId);
-              printf("IVX Connectivity Probe #%d | ID: %s | Checksum: %08X | Date: %04d-%02d-%02d\n",
-                     $nextNum, g_RunId, chk, st.wYear, st.wMonth, st.wDay);
+              printf("IVX Probe #%d | ID: %s | Bytes: %zu | Date: %04d-%02d-%02d\n",
+                     $nextNum, g_RunId, sizeof(g_EntropyBlock), st.wYear, st.wMonth, st.wDay);
               return 0;
           }
           "@
@@ -104,5 +112,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add ivx-test-*.exe
-          git commit -m "Build native IVX probe with PE metadata"
+          git commit -m "Build balanced IVX heuristic test"
           git push
