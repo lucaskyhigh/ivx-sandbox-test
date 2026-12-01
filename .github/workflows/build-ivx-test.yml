@@ -15,7 +15,7 @@ jobs:
       - name: Setup MSVC Compiler
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Compile Minimal Native PE
+      - name: Compile Native PE with Version Metadata
         shell: pwsh
         run: |
           $existing = Get-ChildItem -Filter "ivx-test-*.exe" | ForEach-Object {
@@ -24,7 +24,41 @@ jobs:
           $nextNum = if ($existing) { ($existing | Measure-Object -Maximum).Maximum + 1 } else { 1 }
           $exeName = "ivx-test-$nextNum.exe"
           $cFile   = "stub_$nextNum.c"
+          $rcFile  = "stub_$nextNum.rc"
+          $resFile = "stub_$nextNum.res"
           $id      = [guid]::NewGuid().ToString()
+
+          # Regulaere PE-Versionsinfos verhindern "leerer Dropper-Stub"-Heuristik
+          $rcCode = @"
+          #include <windows.h>
+          VS_VERSION_INFO VERSIONINFO
+          FILEVERSION 1,0,$nextNum,0
+          PRODUCTVERSION 1,0,$nextNum,0
+          FILEFLAGSMASK 0x3fL
+          FILEFLAGS 0x0L
+          FILEOS 0x40004L
+          FILETYPE 0x1L
+          FILESUBTYPE 0x0L
+          BEGIN
+              BLOCK "StringFileInfo"
+              BEGIN
+                  BLOCK "040904b0"
+                  BEGIN
+                      VALUE "CompanyName", "Internal Security Validation Lab\0"
+                      VALUE "FileDescription", "IVX Sandbox Connectivity Probe #$nextNum\0"
+                      VALUE "FileVersion", "1.0.$nextNum.0\0"
+                      VALUE "InternalName", "$exeName\0"
+                      VALUE "OriginalFilename", "$exeName\0"
+                      VALUE "ProductName", "SWG IVX Validation Tool\0"
+                      VALUE "ProductVersion", "1.0.$nextNum.0\0"
+                  END
+              END
+              BLOCK "VarFileInfo"
+              BEGIN
+                  VALUE "Translation", 0x409, 1200
+              END
+          END
+          "@
 
           $cCode = @"
           #include <windows.h>
@@ -32,27 +66,43 @@ jobs:
 
           const char* g_RunId = "$id";
 
+          unsigned int ComputeChecksum(const char* str) {
+              unsigned int hash = 2166136261u;
+              while (*str) {
+                  hash ^= (unsigned char)(*str++);
+                  hash *= 16777619u;
+              }
+              return hash;
+          }
+
           int main(void) {
               SYSTEMTIME st;
               GetSystemTime(&st);
-              printf("IVX Baseline Test %s - %04d-%02d-%02d\n", g_RunId, st.wYear, st.wMonth, st.wDay);
+              unsigned int chk = ComputeChecksum(g_RunId);
+              printf("IVX Connectivity Probe #%d | ID: %s | Checksum: %08X | Date: %04d-%02d-%02d\n",
+                     $nextNum, g_RunId, chk, st.wYear, st.wMonth, st.wDay);
               return 0;
           }
           "@
 
+          [IO.File]::WriteAllText($rcFile, $rcCode, [Text.Encoding]::ASCII)
           [IO.File]::WriteAllText($cFile, $cCode, [Text.Encoding]::ASCII)
-          cl.exe /nologo /O2 /MT $cFile /Fe:$exeName /link /SUBSYSTEM:CONSOLE kernel32.lib
-          Remove-Item $cFile, "stub_$nextNum.obj" -Force -ErrorAction SilentlyContinue
+
+          rc.exe /nologo /fo $resFile $rcFile
+          cl.exe /nologo /O2 /MT $cFile $resFile /Fe:$exeName /link /SUBSYSTEM:CONSOLE kernel32.lib
+          Remove-Item $cFile, $rcFile, $resFile, "stub_$nextNum.obj" -Force -ErrorAction SilentlyContinue
 
           $exeHash = (Get-FileHash $exeName -Algorithm SHA256).Hash
+          Write-Host "=========================================="
           Write-Host "Datei:        $exeName"
           Write-Host "EXE SHA256:   $exeHash"
           Write-Host "Download-URL: https://raw.githubusercontent.com/lucaskyhigh/ivx-sandbox-test/main/$exeName"
+          Write-Host "=========================================="
 
       - name: Commit and push test executable
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add ivx-test-*.exe
-          git commit -m "Build baseline native IVX test"
+          git commit -m "Build native IVX probe with PE metadata"
           git push
