@@ -15,7 +15,7 @@ jobs:
       - name: Setup MSVC Compiler
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Compile High-Heuristic Native PE & Pack with UPX
+      - name: Compile Calibrated Native PE & Pack with UPX
         shell: pwsh
         run: |
           # 1. UPX auf den GitHub Runner laden
@@ -25,7 +25,7 @@ jobs:
           Expand-Archive "$env:TEMP\upx.zip" -DestinationPath "$env:TEMP\upx" -Force
           $upxExe = (Get-ChildItem "$env:TEMP\upx" -Recurse -Filter "upx.exe" | Select-Object -First 1).FullName
 
-          # 2. Naechste freie Dateinummer ermitteln
+          # 2. Naechste freie Dateinummer ermitteln (ivx-test-1.exe, ivx-test-2.exe, ...)
           $existing = Get-ChildItem -Filter "ivx-test-*.exe" | ForEach-Object {
             if ($_.Name -match '^ivx-test-(\d+)\.exe$') { [int]$matches[1] }
           }
@@ -41,6 +41,7 @@ jobs:
 
           $id = [guid]::NewGuid().ToString()
 
+          # 4. Kalibrierter C-Code (hohe Entropie + UPX, ohne Process-Hollowing-Signatur)
           $cCode = @"
           #include <windows.h>
           #include <stdio.h>
@@ -48,27 +49,12 @@ jobs:
           const unsigned char g_EntropyPayload[262144] = { $hexArray };
           const char* g_RunId = "$id";
 
-          const char* g_Indicators[] = {
-              "cmd.exe /c powershell.exe -nop -w hidden -enc",
-              "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-              "SeDebugPrivilege",
-              "NtUnmapViewOfSection",
-              "VirtualAllocEx",
-              "WriteProcessMemory",
-              "CreateRemoteThread",
-              "http://127.0.0.1/gate.php"
-          };
-
           void NeverCalledApiRefs(void) {
-              HMODULE hMod = LoadLibraryA("ntdll.dll");
-              FARPROC pProc = GetProcAddress(hMod, "NtUnmapViewOfSection");
-              LPVOID mem = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-              DWORD oldProt = 0;
-              VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &oldProt);
-              HANDLE hProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, 0);
-              WriteProcessMemory(hProc, mem, g_EntropyPayload, 16, NULL);
-              CreateRemoteThread(hProc, NULL, 0, (LPTHREAD_START_ROUTINE)mem, NULL, 0, NULL);
+              HMODULE hMod = LoadLibraryA("kernel32.dll");
+              FARPROC pProc = GetProcAddress(hMod, "IsDebuggerPresent");
+              LPVOID mem = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
               if (IsDebuggerPresent()) { ExitProcess(1); }
+              (void)mem;
               (void)pProc;
           }
 
@@ -76,20 +62,21 @@ jobs:
               if (argc == 9999) {
                   NeverCalledApiRefs();
               }
-              printf("Harmloser IVX Heuristik-Test: %s (Entropy-Bytes: %zu, Indicators: %s)\n",
-                     g_RunId, sizeof(g_EntropyPayload), g_Indicators[0]);
+              printf("Harmloser IVX Heuristik-Test: %s (Bytes: %zu)\n",
+                     g_RunId, sizeof(g_EntropyPayload));
               return 0;
           }
           "@
 
           [IO.File]::WriteAllText($cFile, $cCode, [Text.Encoding]::ASCII)
 
-          # 4. Native EXE kompilieren & mit UPX packen
+          # 5. Native EXE kompilieren & mit UPX packen
           cl.exe /nologo /O2 /MT $cFile /Fe:$exeName /link /SUBSYSTEM:CONSOLE kernel32.lib advapi32.lib
           Remove-Item $cFile, "stub_$nextNum.obj" -Force -ErrorAction SilentlyContinue
 
           & $upxExe --best --force $exeName
 
+          # 6. Hash & Download-URL ausgeben
           $exeHash = (Get-FileHash $exeName -Algorithm SHA256).Hash
           Write-Host "=========================================="
           Write-Host "Datei:        $exeName"
@@ -102,5 +89,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add ivx-test-*.exe
-          git commit -m "Build native UPX IVX heuristic test"
+          git commit -m "Build calibrated IVX heuristic test"
           git push
